@@ -1,10 +1,13 @@
 use crate::config::Config;
 use crate::translation::{
-    TranslationProvider, TranslationResult, clean_text_for_translation, create_smart_prompt,
+    DeltaCallback, TranslationProvider, TranslationResult, clean_text_for_translation,
+    create_smart_prompt, stream_chat_completions, streaming_system_prompt,
 };
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{Value, json};
+
+const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
 
 pub struct OpenAITranslationService {
     client: reqwest::Client,
@@ -372,6 +375,81 @@ impl TranslationProvider for OpenAITranslationService {
         } else {
             self.parse_response_content(content)
         }
+    }
+
+    async fn translate_streaming(
+        &self,
+        text: &str,
+        on_delta: DeltaCallback,
+    ) -> Result<TranslationResult> {
+        let cleaned_text = clean_text_for_translation(text);
+        log::info!("Streaming OpenAI translation for cleaned text: {}", cleaned_text);
+
+        if self.config.model.trim().is_empty() {
+            return Err(anyhow::anyhow!("Model not configured for OpenAI provider"));
+        }
+
+        let system_content = streaming_system_prompt(&self.config.target_language);
+        let user_prompt = format!(
+            "Text to translate into {}:\n{}",
+            self.config.target_language, cleaned_text
+        );
+
+        let is_reasoning_model = self.is_reasoning_model();
+        let model_name = &self.config.model;
+        let system_role = if is_reasoning_model
+            && (model_name.starts_with("o1")
+                || model_name.starts_with("o3")
+                || model_name.starts_with("o4-mini"))
+        {
+            "developer"
+        } else {
+            "system"
+        };
+
+        let mut request_body = json!({
+            "model": self.config.model,
+            "messages": [
+                { "role": system_role, "content": system_content },
+                { "role": "user", "content": user_prompt }
+            ],
+            "stream": true,
+        });
+
+        if is_reasoning_model {
+            // Chat Completions uses the `reasoning_effort` string parameter and
+            // does not support temperature for reasoning models.
+            request_body["max_completion_tokens"] = json!(800);
+            let effort = self.config.reasoning_effort.as_deref().unwrap_or("low");
+            request_body["reasoning_effort"] = json!(effort);
+        } else {
+            request_body["max_tokens"] = json!(800);
+            request_body["temperature"] = json!(0.3);
+        }
+
+        log::info!("Streaming OpenAI request with model: {}", self.config.model);
+
+        let request = self
+            .client
+            .post(OPENAI_CHAT_URL)
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.config.openai_api_key),
+            )
+            .header("Content-Type", "application/json")
+            .json(&request_body);
+
+        let full = stream_chat_completions(request, on_delta.as_ref()).await?;
+
+        if full.trim().is_empty() {
+            return Err(anyhow::anyhow!("Empty streaming response from OpenAI"));
+        }
+
+        Ok(TranslationResult {
+            detected_language: "unknown".to_string(),
+            translated_text: full,
+            target_language: self.config.target_language.clone(),
+        })
     }
 }
 

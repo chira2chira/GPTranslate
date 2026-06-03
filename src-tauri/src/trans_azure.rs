@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::translation::{
-    TranslationProvider, TranslationResult, clean_text_for_translation, create_smart_prompt,
+    DeltaCallback, TranslationProvider, TranslationResult, clean_text_for_translation,
+    create_smart_prompt, stream_chat_completions, streaming_system_prompt,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -547,6 +548,110 @@ impl TranslationProvider for AzureOpenAITranslationService {
         } else {
             self.parse_response_content(content)
         }
+    }
+
+    async fn translate_streaming(
+        &self,
+        text: &str,
+        on_delta: DeltaCallback,
+    ) -> Result<TranslationResult> {
+        let cleaned_text = clean_text_for_translation(text);
+        log::info!("Streaming Azure OpenAI translation for: {}", cleaned_text);
+
+        if self.config.model.trim().is_empty()
+            && self.config.azure_deployment_name.trim().is_empty()
+        {
+            return Err(anyhow::anyhow!(
+                "Model / deployment not configured for Azure OpenAI provider"
+            ));
+        }
+
+        let model_name = if !self.config.azure_deployment_name.is_empty() {
+            &self.config.azure_deployment_name
+        } else {
+            &self.config.model
+        };
+
+        let system_content = streaming_system_prompt(&self.config.target_language);
+        let user_prompt = format!(
+            "Text to translate into {}:\n{}",
+            self.config.target_language, cleaned_text
+        );
+
+        let is_reasoning_model = self.is_reasoning_model();
+        let system_role = if is_reasoning_model
+            && (model_name.starts_with("o1")
+                || model_name.starts_with("o3")
+                || model_name.starts_with("o4-mini"))
+        {
+            "developer"
+        } else {
+            "system"
+        };
+
+        let mut request_body = json!({
+            "messages": [
+                { "role": system_role, "content": system_content },
+                { "role": "user", "content": user_prompt }
+            ],
+            "stream": true,
+        });
+
+        if is_reasoning_model {
+            request_body["max_completion_tokens"] = json!(1000);
+            if model_name.starts_with("gpt-5") {
+                request_body["reasoning_effort"] = json!("minimal");
+            } else if model_name.starts_with("gpt-4.1") {
+                request_body["reasoning_effort"] = json!("low");
+            } else {
+                let effort = self.config.reasoning_effort.as_deref().unwrap_or("low");
+                request_body["reasoning_effort"] = json!(effort);
+            }
+        } else {
+            request_body["max_tokens"] = json!(800);
+            request_body["temperature"] = json!(0.3);
+        }
+
+        // Determine endpoint URL (mirrors call_azure_openai).
+        let is_models_endpoint = self.config.azure_endpoint.contains("services.ai.azure.com");
+        let url = if is_models_endpoint {
+            if !self.config.azure_deployment_name.is_empty() {
+                request_body["model"] = json!(self.config.azure_deployment_name);
+            }
+            format!(
+                "{}/models/chat/completions?api-version={}",
+                self.config.azure_endpoint.trim_end_matches('/'),
+                self.config.azure_api_version
+            )
+        } else {
+            format!(
+                "{}/openai/deployments/{}/chat/completions?api-version={}",
+                self.config.azure_endpoint.trim_end_matches('/'),
+                self.config.azure_deployment_name,
+                self.config.azure_api_version
+            )
+        };
+
+        log::info!("Streaming Azure OpenAI request to: {}", url);
+
+        let request = self
+            .client
+            .post(&url)
+            .header("api-key", &self.config.azure_api_key)
+            .header("Content-Type", "application/json")
+            .json(&request_body);
+
+        let full = stream_chat_completions(request, on_delta.as_ref()).await?;
+
+        if full.trim().is_empty() {
+            return Err(anyhow::anyhow!("Empty streaming response from Azure OpenAI"));
+        }
+
+        Ok(TranslationResult {
+            detected_language: "unknown".to_string(),
+            translated_text: full,
+            target_language: self.config.target_language.clone(),
+        })
     }
 }
 

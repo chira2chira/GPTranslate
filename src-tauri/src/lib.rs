@@ -112,6 +112,48 @@ async fn translate(text: String, config: State<'_, AppState>) -> Result<Translat
     }
 }
 
+// Payload for streamed translation fragments. `request_id` lets the frontend
+// ignore deltas from a translation it has already superseded.
+#[derive(Clone, serde::Serialize)]
+struct TranslationChunk {
+    request_id: u64,
+    delta: String,
+}
+
+#[tauri::command]
+async fn translate_streaming(
+    text: String,
+    request_id: u64,
+    window: tauri::Window,
+    config: State<'_, AppState>,
+) -> Result<TranslationResult, String> {
+    // Build the per-delta callback that streams fragments to the UI.
+    let win = window.clone();
+    let on_delta: translation::DeltaCallback = Box::new(move |delta: String| {
+        let _ = win.emit("translation-chunk", TranslationChunk { request_id, delta });
+    });
+
+    match translation::translate_text_streaming(text, config, on_delta).await {
+        Ok(response) => {
+            if let Err(e) = add_translation_to_history(
+                response.original_text.clone(),
+                response.translated_text.clone(),
+                response.detected_language.clone(),
+                response.target_language.clone(),
+            ) {
+                log::error!("Failed to add streamed translation to history: {}", e);
+            }
+            Ok(TranslationResult {
+                detected_language: response.detected_language,
+                translated_text: response.translated_text,
+                target_language: response.target_language,
+            })
+        }
+        Err(translation::Error::DuplicateRequest) => Err("Duplicate request".to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[tauri::command]
 async fn get_config(state: State<'_, AppState>) -> Result<Config, String> {
     let config = state.config.lock().await;
@@ -678,6 +720,7 @@ pub fn run() {
             show_main_window,
             get_clipboard_text,
             translate,
+            translate_streaming,
             get_config,
             save_config,
             copy_to_clipboard,

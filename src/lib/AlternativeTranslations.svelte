@@ -292,8 +292,8 @@
     >
   {/if}
 
-  <!-- Loading indicator overlay -->
-  {#if isTranslating}
+  <!-- Loading indicator overlay (only until the first streamed fragment) -->
+  {#if isTranslating && !translatedText}
     <div
       class="absolute inset-0 flex items-center justify-center z-10"
       style="background-color: var(--color-field-bg);"

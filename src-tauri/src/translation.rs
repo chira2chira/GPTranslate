@@ -59,9 +59,98 @@ impl From<anyhow::Error> for Error {
     }
 }
 
+/// Callback invoked for each streamed translation delta (a fragment of the
+/// translated text). Boxed so it can be passed through the async trait.
+pub type DeltaCallback = Box<dyn Fn(String) + Send + Sync>;
+
 #[async_trait]
 pub trait TranslationProvider {
     async fn translate(&self, text: &str) -> Result<TranslationResult>;
+
+    /// Streaming variant of `translate`. Providers that support server-sent
+    /// events override this to emit translated-text fragments via `on_delta`
+    /// as they arrive. The default implementation performs a normal
+    /// (non-streaming) translation and emits the whole result as a single
+    /// delta, so providers without streaming still work transparently.
+    async fn translate_streaming(
+        &self,
+        text: &str,
+        on_delta: DeltaCallback,
+    ) -> Result<TranslationResult> {
+        let result = self.translate(text).await?;
+        if !result.translated_text.is_empty() {
+            on_delta(result.translated_text.clone());
+        }
+        Ok(result)
+    }
+}
+
+/// System prompt for streaming translations. Unlike the regular path, this asks
+/// the model for the plain translated text only (no JSON wrapper) so fragments
+/// can be displayed to the user as they arrive. Shared by OpenAI/Azure OpenAI.
+pub fn streaming_system_prompt(target_language: &str) -> String {
+    format!(
+        "You are a professional translation engine. Translate the user's text into {}. \
+Output ONLY the translated text, with no explanations, labels, quotes, or surrounding formatting. \
+Preserve the original line breaks and paragraph structure.",
+        target_language
+    )
+}
+
+/// Parse an OpenAI-compatible chat-completions SSE stream, emitting each
+/// `choices[0].delta.content` fragment through `on_delta` and returning the
+/// fully accumulated text. Shared by the OpenAI and Azure OpenAI providers
+/// since both speak the same wire format.
+pub async fn stream_chat_completions(
+    request: reqwest::RequestBuilder,
+    on_delta: &(dyn Fn(String) + Send + Sync),
+) -> Result<String> {
+    use futures_util::StreamExt;
+
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let error_text = response.text().await.unwrap_or_default();
+        return Err(anyhow::anyhow!(
+            "Streaming request failed ({}): {}",
+            status,
+            error_text
+        ));
+    }
+
+    let mut stream = response.bytes_stream();
+    // Buffer raw bytes so multi-byte UTF-8 characters split across network
+    // chunks are only decoded once a full SSE line (terminated by '\n') exists.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut full = String::new();
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        buf.extend_from_slice(&chunk);
+
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            let line = line.trim();
+
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                continue;
+            }
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(data)
+                && let Some(delta) = json["choices"][0]["delta"]["content"].as_str()
+                && !delta.is_empty()
+            {
+                full.push_str(delta);
+                on_delta(delta.to_string());
+            }
+        }
+    }
+
+    Ok(full)
 }
 
 pub struct TranslationService {
@@ -178,32 +267,17 @@ pub fn create_smart_prompt(config: &Config, _source_override: Option<&str>) -> S
     prompt
 }
 
-pub async fn translate_text(
-    text: String,
-    config: tauri::State<'_, crate::AppState>,
-) -> Result<TranslationResponse, Error> {
-    log::info!("translate_text called with text: {}", text);
-
-    let config_guard = config.config.lock().await;
-    let mut config_clone = config_guard.clone();
-    drop(config_guard);
-
-    log::info!(
-        "Config loaded - API Provider: {}, Model: {}, Target: {}, Alternative: {}, Custom Prompt: {}",
-        config_clone.api_provider,
-        config_clone.model,
-        config_clone.target_language,
-        config_clone.alternative_target_language,
-        config_clone.custom_prompt
-    );
-
-    // --- Pre-detect language to choose effective target (smart switch) ---
-    let primary = config_clone.target_language.clone();
-    let alternative = config_clone.alternative_target_language.clone();
+/// Run whatlang pre-detection and apply the smart language switch, returning
+/// the effective target language and the pre-detected source language (if any).
+/// Shared by the streaming and non-streaming translation entry points so both
+/// resolve the target identically.
+fn resolve_effective_target(config: &Config, text: &str) -> (String, Option<String>) {
+    let primary = config.target_language.clone();
+    let alternative = config.alternative_target_language.clone();
     let mut pre_detected_language: Option<String> = None;
 
     // Respect explicit user source override: treat it as detected.
-    if let Some(user_source) = config_clone.user_source_language.clone() {
+    if let Some(user_source) = config.user_source_language.clone() {
         log::info!("User source language override present: {}", user_source);
         pre_detected_language = Some(user_source);
     } else {
@@ -280,6 +354,31 @@ pub async fn translate_text(
         effective_target
     );
 
+    (effective_target, pre_detected_language)
+}
+
+pub async fn translate_text(
+    text: String,
+    config: tauri::State<'_, crate::AppState>,
+) -> Result<TranslationResponse, Error> {
+    log::info!("translate_text called with text: {}", text);
+
+    let config_guard = config.config.lock().await;
+    let mut config_clone = config_guard.clone();
+    drop(config_guard);
+
+    log::info!(
+        "Config loaded - API Provider: {}, Model: {}, Target: {}, Alternative: {}, Custom Prompt: {}",
+        config_clone.api_provider,
+        config_clone.model,
+        config_clone.target_language,
+        config_clone.alternative_target_language,
+        config_clone.custom_prompt
+    );
+
+    let (effective_target, pre_detected_language) =
+        resolve_effective_target(&config_clone, &text);
+
     // Mutate only the local clone's target_language so provider translates directly to chosen language.
     config_clone.target_language = effective_target.clone();
 
@@ -316,6 +415,56 @@ pub async fn translate_text(
             } else {
                 Err(Error::ApiError(e))
             }
+        }
+    }
+}
+
+/// Streaming counterpart of `translate_text`. Resolves the effective target the
+/// same way, then drives the provider's streaming path, forwarding each text
+/// fragment through `on_delta` while still returning the final assembled
+/// `TranslationResponse` (used for history and the detected/target language
+/// metadata the UI shows).
+pub async fn translate_text_streaming(
+    text: String,
+    config: tauri::State<'_, crate::AppState>,
+    on_delta: DeltaCallback,
+) -> Result<TranslationResponse, Error> {
+    log::info!("translate_text_streaming called with text: {}", text);
+
+    let config_guard = config.config.lock().await;
+    let mut config_clone = config_guard.clone();
+    drop(config_guard);
+
+    let (effective_target, pre_detected_language) =
+        resolve_effective_target(&config_clone, &text);
+
+    config_clone.target_language = effective_target.clone();
+
+    let provider = create_provider(config_clone.clone());
+    match provider.translate_streaming(&text, on_delta).await {
+        Ok(result) => {
+            log::info!("Streaming translation completed successfully");
+
+            // Streaming uses a plain-text prompt, so the provider rarely reports
+            // a detected language; fall back to the whatlang pre-detection.
+            let final_detected = if result.detected_language.eq_ignore_ascii_case("unknown") {
+                pre_detected_language
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string())
+            } else {
+                result.detected_language.clone()
+            };
+
+            Ok(TranslationResponse {
+                original_text: text,
+                translated_text: result.translated_text,
+                detected_language: final_detected,
+                target_language: effective_target,
+            })
+        }
+        Err(e) => {
+            log::error!("Streaming translation failed: {}", e);
+            Err(Error::ApiError(e))
         }
     }
 }

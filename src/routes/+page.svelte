@@ -57,6 +57,10 @@
   let lastTranslationTime = 0
   const RESET_PROTECTION_DELAY = 1000
 
+  // Streaming: monotonically increasing id so out-of-order chunks/results from
+  // a superseded translation are ignored.
+  let currentStreamId = 0
+
   // Function to apply theme based on configuration
   function applyTheme(theme: string) {
     if (theme === "auto") {
@@ -226,6 +230,17 @@
         if (config?.auto_translate_enabled && config?.auto_translate_on_paste) {
           debouncedTranslateText()
         }
+      })
+
+      // Listen for streamed translation fragments
+      await listen("translation-chunk", (event) => {
+        const payload = event.payload as {
+          request_id: number
+          delta: string
+        }
+        // Ignore chunks from a translation that has been superseded
+        if (payload.request_id !== currentStreamId) return
+        translatedText += payload.delta
       }) // Listen for reset detected language from global shortcut
       await listen("reset-detected-language", () => {
         // Debounce reset events and protect recent translations
@@ -282,12 +297,23 @@
       return
     }
 
+    // New generation: chunk listener and result handling below key off this id
+    // so a previous in-flight translation can't clobber the current one.
+    const requestId = ++currentStreamId
+
     isTranslating = true
+    // Clear previous output so streamed fragments build up from empty
+    translatedText = ""
+    detectedLanguage = ""
+    targetLanguage = ""
     try {
-      const result = (await invoke("translate", {
+      const result = (await invoke("translate_streaming", {
         text: originalText,
+        requestId,
       })) as any
 
+      // A newer translation started while we were awaiting; discard this result
+      if (requestId !== currentStreamId) return
 
       // Support multiple possible backend response shapes
       const translated =
@@ -299,6 +325,8 @@
             result.text)) ??
         ""
 
+      // Use the final assembled text as the source of truth (the streamed
+      // fragments were only for live display)
       translatedText =
         typeof translated === "string" ? translated : JSON.stringify(translated)
 
@@ -327,12 +355,13 @@
       // Update last translation time to protect against immediate resets
       lastTranslationTime = Date.now()
     } catch (e) {
+      if (requestId !== currentStreamId) return
       console.error("Translation failed:", e)
       translatedText = "Translation failed: " + e
       detectedLanguage = ""
       targetLanguage = ""
     } finally {
-      isTranslating = false
+      if (requestId === currentStreamId) isTranslating = false
     }
   }
 
