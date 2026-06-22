@@ -13,6 +13,7 @@ mod provider_factory;
 pub mod theme;
 mod trans_azure;
 mod trans_azure_translator;
+mod trans_deepseek;
 mod trans_ollama;
 mod trans_openai;
 mod translation;
@@ -347,6 +348,16 @@ async fn validate_api_key(
             } else {
                 Err("Ollama URL is required".to_string())
             }
+        }
+        "deepseek" => {
+            let response = client
+                .get("https://api.deepseek.com/v1/models")
+                .header("Authorization", format!("Bearer {}", api_key))
+                .send()
+                .await
+                .map_err(|e| format!("Request failed: {}", e))?;
+
+            Ok(response.status().is_success())
         }
         "azure_translator" => {
             if let Some(endpoint) = endpoint {

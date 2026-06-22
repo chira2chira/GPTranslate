@@ -58,7 +58,7 @@
       <h5 class="card-title flex items-center gap-2">
         <WrenchScrewdriverIcon class="h-5 w-5" />API Configuration
       </h5>
-      <div class="grid grid-cols-4 gap-3 mx-8">
+      <div class="grid grid-cols-5 gap-3 mx-8">
         <div class="form-control">
           <button
             type="button"
@@ -161,6 +161,32 @@
               </svg>
             </div>
             <span class="truncate">Ollama</span>
+          </button>
+        </div>
+
+        <div class="form-control">
+          <button
+            type="button"
+            class={`btn btn-soft w-full justify-center flex-col gap-2 text-center text-xs aspect-square h-24 rounded-xl ${config.api_provider === "deepseek" ? "btn-active" : ""}`}
+            onclick={() => {
+              updateConfig("api_provider", "deepseek")
+              onApiProviderChange()
+            }}
+          >
+            <div class="w-10 h-10 flex-shrink-0">
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="40"
+                height="40"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+              >
+                <path
+                  d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 15.93c-3.94-.49-7-3.85-7-7.93 0-.62.08-1.22.21-1.79L9 13v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V5.07c3.94.49 7 3.85 7 7.93 0 1.46-.39 2.82-1.1 3.99v.4z"
+                ></path>
+              </svg>
+            </div>
+            <span class="truncate">DeepSeek</span>
           </button>
         </div>
       </div>
@@ -473,6 +499,39 @@
                 enable at least one AI model in the Model Management section first.
               {/if}
             </span>
+          </div>
+        </div>
+      {:else if config.api_provider === "deepseek"}
+        <div class="form-control w-full">
+          <label class="label" for="deepseek-key">
+            <span class="label-text font-medium mb-2">DeepSeek API Key</span>
+          </label>
+          <div class="flex items-center gap-2">
+            <input
+              id="deepseek-key"
+              type="password"
+              class="input input-bordered bg-base-200 flex-1"
+              style="appearance: none; -webkit-appearance: none; -moz-appearance: textfield;"
+              value={config.deepseek_api_key}
+              placeholder="sk-..."
+              onblur={validateApiKey}
+              oninput={(e) =>
+                updateConfig(
+                  "deepseek_api_key",
+                  (e.target as HTMLInputElement).value
+                )}
+            />
+            <div class="w-8 h-8 flex items-center justify-center">
+              {#if isValidatingApiKey}
+                <span class="loading loading-spinner loading-sm"></span>
+              {:else if apiKeyValid === true}
+                <span class="text-success text-lg">✓</span>
+              {:else if apiKeyValid === false}
+                <span class="text-error text-lg">✕</span>
+              {:else}
+                <span class="text-base-content/50 text-lg">?</span>
+              {/if}
+            </div>
           </div>
         </div>
       {:else if config.api_provider === "ollama"}

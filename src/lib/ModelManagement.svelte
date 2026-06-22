@@ -76,6 +76,7 @@
               <option value="openai">OpenAI</option>
               <option value="azure_openai">Azure OpenAI</option>
               <option value="ollama">Ollama</option>
+              <option value="deepseek">DeepSeek</option>
             </select>
           </div>
           <div class="form-control w-full flex flex-col">
@@ -146,6 +147,7 @@
               {provider === "openai" ? "OpenAI"
               : provider === "azure_openai" ? "Azure OpenAI"
               : provider === "ollama" ? "Ollama"
+              : provider === "deepseek" ? "DeepSeek"
               : provider} Models
             </h5>
             <span class="badge badge-outline badge-sm">

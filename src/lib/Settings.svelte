@@ -248,7 +248,8 @@
       (config.api_provider === "azure_translator" &&
         (!config.azure_translator_api_key ||
           !config.azure_translator_endpoint)) ||
-      (config.api_provider === "ollama" && !config.ollama_url)
+      (config.api_provider === "ollama" && !config.ollama_url) ||
+      (config.api_provider === "deepseek" && !config.deepseek_api_key)
     ) {
       return
     }
@@ -262,6 +263,7 @@
           : config.api_provider === "azure_openai" ? config.azure_api_key
           : config.api_provider === "azure_translator" ?
             config.azure_translator_api_key
+          : config.api_provider === "deepseek" ? config.deepseek_api_key
           : "", // Ollama doesn't need an API key
         endpoint:
           config.api_provider === "azure_openai" ? config.azure_endpoint

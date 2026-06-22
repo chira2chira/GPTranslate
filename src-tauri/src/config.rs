@@ -14,8 +14,9 @@ pub struct ModelConfig {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Config {
-    pub api_provider: String, // "openai", "azure_openai", "azure_translator", or "ollama"
+    pub api_provider: String, // "openai", "azure_openai", "azure_translator", "ollama", or "deepseek"
     pub openai_api_key: String,
+    pub deepseek_api_key: String,
     pub azure_endpoint: String,
     pub azure_api_key: String,
     pub azure_api_version: String,
@@ -52,10 +53,12 @@ impl Default for Config {
         available_models.insert("azure_openai".to_string(), vec![]);
         available_models.insert("azure_translator".to_string(), vec![]);
         available_models.insert("ollama".to_string(), vec![]);
+        available_models.insert("deepseek".to_string(), vec![]);
 
         Self {
             api_provider: "".to_string(),
             openai_api_key: "".to_string(),
+            deepseek_api_key: "".to_string(),
             azure_endpoint: "".to_string(),
             azure_api_key: "".to_string(),
             azure_api_version: "".to_string(),
@@ -99,7 +102,7 @@ impl Config {
 
         // Validate provider
         match provider.as_str() {
-            "openai" | "azure_openai" | "ollama" => {}
+            "openai" | "azure_openai" | "ollama" | "deepseek" => {}
             other => {
                 log::warn!("Unknown alternatives fallback provider '{}'", other);
                 return None;
@@ -229,6 +232,21 @@ impl Config {
                                 .insert("azure_translator".to_string(), serde_json::json!([]));
                             available_models.insert("ollama".to_string(), serde_json::json!([]));
                             value["available_models"] = serde_json::Value::Object(available_models);
+                        }
+
+                        // Add deepseek_api_key if missing
+                        if value.get("deepseek_api_key").is_none() {
+                            value["deepseek_api_key"] =
+                                serde_json::Value::String("".to_string());
+                        }
+
+                        // Add deepseek to available_models if missing
+                        if let Some(models) = value.get_mut("available_models")
+                            && let Some(obj) = models.as_object_mut()
+                        {
+                            if !obj.contains_key("deepseek") {
+                                obj.insert("deepseek".to_string(), serde_json::json!([]));
+                            }
                         }
 
                         // Add azure_translator fields if missing
